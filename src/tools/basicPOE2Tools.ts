@@ -143,7 +143,7 @@ function createGetUniqueItemsTool(client: POE2ScoutClient, logger: Logger): Tool
         content: [
           {
             type: 'text',
-            text: JSON.stringify(response.items || response, null, 2),
+            text: JSON.stringify(response, null, 2),
           },
         ],
       };
@@ -200,7 +200,7 @@ function createGetCurrencyItemsTool(client: POE2ScoutClient, logger: Logger): To
         content: [
           {
             type: 'text',
-            text: JSON.stringify(response.items || response, null, 2),
+            text: JSON.stringify(response, null, 2),
           },
         ],
       };
@@ -465,7 +465,7 @@ function createAnalyzePriceHistoryTool(client: POE2ScoutClient, logger: Logger):
           },
           league: {
             type: 'string',
-            description: 'League to analyze (optional, defaults to "Dawn of the Hunt")',
+            description: 'League to analyze (optional, defaults to the current league)',
           },
           analysisType: {
             type: 'string',
@@ -482,44 +482,45 @@ function createAnalyzePriceHistoryTool(client: POE2ScoutClient, logger: Logger):
       },
     },
     handler: async (args: any): Promise<CallToolResult> => {
-      const { 
-        itemName, 
-        league = 'Dawn of the Hunt', 
+      const {
+        itemName,
+        league,
         analysisType = 'comprehensive',
-        category = 'currency' 
+        category = 'currency'
       } = args;
 
       logger.debug('Analyzing price history', { itemName, league, analysisType, category });
 
       try {
         // First, search for the item to get price data
-        let itemData;
-        let searchResults;
+        let itemData: any;
 
-        // Try currency search first
-        try {
-          searchResults = await client.getCurrencyItems(category, {
-            search: itemName,
-            league,
-            limit: 1,
-          });
-          itemData = searchResults.items?.[0];
-        } catch (error) {
-          logger.debug('Currency search failed, trying basic search', { error });
-        }
-
-        // If not found in currency, try basic search
-        if (!itemData) {
+        if (category && category !== 'currency') {
+          // Unique item lookup within the given category
           try {
-            const basicSearch = await client.getAllItems({
+            const res = await client.getUniqueItems(category, {
               search: itemName,
-              league,
+              ...(league && { league }),
+            });
+            itemData =
+              res.items?.find(
+                (it: any) =>
+                  (it.Name ?? it.name ?? '').toLowerCase() === itemName.toLowerCase()
+              ) ?? res.items?.[0];
+          } catch (error) {
+            logger.debug('Unique search failed', { error });
+          }
+        } else {
+          // Currency lookup
+          try {
+            const res = await client.getCurrencyItems('currency', {
+              search: itemName,
+              ...(league && { league }),
               limit: 1,
             });
-            // Check both currency and unique items
-            itemData = basicSearch.currencyItems?.[0] || basicSearch.uniqueItems?.[0];
+            itemData = res.items?.[0];
           } catch (error) {
-            logger.debug('Basic search failed', { error });
+            logger.debug('Currency search failed', { error });
           }
         }
 
@@ -538,10 +539,24 @@ function createAnalyzePriceHistoryTool(client: POE2ScoutClient, logger: Logger):
           };
         }
 
-        // Extract price data - handle different item types
-        const currentPrice = (itemData as any).currentPrice || 0;
-        const priceLogs = (itemData as any).priceLogs || [];
-        const itemText = (itemData as any).text || (itemData as any).name || itemName;
+        // Extract price data - the API uses capitalized field names
+        const currentPrice =
+          (itemData as any).CurrentPrice ?? (itemData as any).currentPrice ?? 0;
+        const rawLogs =
+          (itemData as any).PriceLogs ?? (itemData as any).priceLogs ?? [];
+        const priceLogs = (Array.isArray(rawLogs) ? rawLogs : [])
+          .filter(Boolean)
+          .map((l: any) => ({
+            price: l.Price ?? l.price ?? l.value ?? 0,
+            time: l.Time ?? l.time ?? l.timestamp ?? '',
+            quantity: l.Quantity ?? l.quantity ?? l.count ?? 0,
+          }));
+        const itemText =
+          (itemData as any).Text ||
+          (itemData as any).Name ||
+          (itemData as any).text ||
+          (itemData as any).name ||
+          itemName;
 
         // Fetch real-time currency rates for context
         let realTimeRates: { chaosRate?: number; divineRate?: number } = {};
@@ -550,12 +565,13 @@ function createAnalyzePriceHistoryTool(client: POE2ScoutClient, logger: Logger):
           if (itemText.toLowerCase() !== 'chaos orb') {
             const chaosSearch = await client.getCurrencyItems('currency', {
               search: 'Chaos Orb',
-              league,
+              ...(league && { league }),
               limit: 1,
             });
-            const chaosData = chaosSearch.items?.[0];
-            if (chaosData && (chaosData as any).currentPrice) {
-              realTimeRates.chaosRate = (chaosData as any).currentPrice;
+            const chaosData: any = chaosSearch.items?.[0];
+            const chaosPrice = chaosData?.CurrentPrice ?? chaosData?.currentPrice;
+            if (chaosPrice) {
+              realTimeRates.chaosRate = chaosPrice;
             }
           }
 
@@ -563,12 +579,13 @@ function createAnalyzePriceHistoryTool(client: POE2ScoutClient, logger: Logger):
           if (itemText.toLowerCase() !== 'divine orb') {
             const divineSearch = await client.getCurrencyItems('currency', {
               search: 'Divine Orb',
-              league,
+              ...(league && { league }),
               limit: 1,
             });
-            const divineData = divineSearch.items?.[0];
-            if (divineData && (divineData as any).currentPrice) {
-              realTimeRates.divineRate = (divineData as any).currentPrice;
+            const divineData: any = divineSearch.items?.[0];
+            const divinePrice = divineData?.CurrentPrice ?? divineData?.currentPrice;
+            if (divinePrice) {
+              realTimeRates.divineRate = divinePrice;
             }
           }
         } catch (error) {
