@@ -44,7 +44,7 @@ export class ConfigManager {
    */
   private getDefaults(): POE2ScoutConfig {
     return {
-      baseURL: 'https://poe2scout.com/api',
+      baseURL: 'https://api.poe2scout.com',
       timeout: 30000,
       retries: 3,
       retryDelay: 1000,
