@@ -18,15 +18,45 @@ import {
   UniqueBaseItem,
 } from '../types/api.js';
 
+// Long enough to cover the league lookups of one tool call, short enough to pick up a new league.
+const LEAGUES_TTL_MS = 60_000;
+
+function searchPage<T>(
+  items: T[],
+  names: (item: any) => Array<string | undefined>,
+  search: string,
+  page = 1,
+  perPage = 100
+): { items: T[]; total: number; pages: number; currentPage: number } {
+  const q = search.toLowerCase();
+  const lower = (item: T) => names(item).map((n) => n?.toLowerCase() ?? '');
+  const matches = items.filter((item) => lower(item).some((n) => n.includes(q)));
+  matches.sort((a, b) => Number(lower(b).includes(q)) - Number(lower(a).includes(q)));
+
+  return {
+    items: matches.slice((page - 1) * perPage, page * perPage),
+    total: matches.length,
+    pages: Math.ceil(matches.length / perPage),
+    currentPage: page,
+  };
+}
+
 export class POE2ScoutClient {
   private axiosInstance: AxiosInstance;
   private rateLimiter: RateLimiter;
   private retryHandler: RetryHandler;
   private configManager: ConfigManager;
 
+  // The POE2Scout API is scoped by realm ("poe2") and league. These are
+  // resolved lazily so callers can keep using bare method calls.
+  private realm: string;
+  private leaguesCache: { leagues: any[]; expires: number } | null = null;
+
   constructor(config: Partial<POE2ScoutConfig> = {}) {
     this.configManager = new ConfigManager(config);
     const clientConfig = this.configManager.getConfig();
+
+    this.realm = process.env['POE2SCOUT_REALM'] || 'poe2';
 
     // Initialize rate limiter
     this.rateLimiter = new RateLimiter(
@@ -109,28 +139,106 @@ export class POE2ScoutClient {
   private async request<T>(config: AxiosRequestConfig): Promise<T> {
     return this.retryHandler.execute(async () => {
       const response: AxiosResponse<T> = await this.axiosInstance.request(config);
+      // A web page also answers 200; it must not be used or cached as data.
+      if (typeof response.data !== 'object' || response.data === null) {
+        const error = new Error(`Service returned a non-JSON answer for ${config.url}`) as APIError;
+        error.status = response.status;
+        throw error;
+      }
       return response.data;
     });
+  }
+
+  /**
+   * Resolve the realm-scoped league path segment.
+   *
+   * Accepts either a league display name ("Rise of the Abyssal") or a short
+   * name ("abyssal"); both are valid in the API path. When no league is given
+   * the current (non-hardcore) league is selected automatically.
+   */
+  private async resolveLeague(league?: string): Promise<string> {
+    const leagues = await this.fetchLeaguesRaw();
+
+    if (league) {
+      const match = leagues.find(
+        (l) =>
+          l.ShortName?.toLowerCase() === league.toLowerCase() ||
+          l.Value?.toLowerCase() === league.toLowerCase()
+      );
+      return match?.ShortName ?? league;
+    }
+
+    const current =
+      leagues.find((l) => l.IsCurrent && !String(l.ShortName).endsWith('hc')) ??
+      leagues.find((l) => l.IsCurrent) ??
+      leagues[0];
+    return current?.ShortName ?? 'standard';
+  }
+
+  /**
+   * Fetch the raw leagues list. It carries prices, so pass `fresh` when they are returned.
+   */
+  private async fetchLeaguesRaw(fresh = false): Promise<any[]> {
+    if (!fresh && this.leaguesCache && Date.now() < this.leaguesCache.expires) {
+      return this.leaguesCache.leagues;
+    }
+    const leagues = await this.request<any[]>({
+      method: 'GET',
+      url: `/${this.realm}/Leagues`,
+    });
+    if (!Array.isArray(leagues) || leagues.length === 0) {
+      throw new Error('Service returned no league list');
+    }
+    this.leaguesCache = { leagues, expires: Date.now() + LEAGUES_TTL_MS };
+    return leagues;
   }
 
   /**
    * Get all available leagues
    */
   async getLeagues(): Promise<League[]> {
-    return this.request<League[]>({
-      method: 'GET',
-      url: '/leagues',
-    });
+    return (await this.fetchLeaguesRaw(true)) as unknown as League[];
   }
 
   /**
-   * Get all item categories
+   * Exalt prices of the Chaos and Divine Orbs as published with the league list
    */
-  async getItemCategories(): Promise<CategoriesResponse> {
+  async getCurrencyRates(league?: string): Promise<{ chaosRate?: number; divineRate?: number }> {
+    const leagueName = await this.resolveLeague(league);
+    const leagues = await this.fetchLeaguesRaw(true);
+    const match = leagues.find((l) => l.ShortName === leagueName);
+    if (!match?.DivinePrice || !match.ChaosDivinePrice) return {};
+    return {
+      chaosRate: match.DivinePrice / match.ChaosDivinePrice,
+      divineRate: match.DivinePrice,
+    };
+  }
+
+  /**
+   * Get all item categories (unique and currency) for a league
+   */
+  async getItemCategories(league?: string): Promise<CategoriesResponse> {
+    const leagueName = await this.resolveLeague(league);
     return this.request<CategoriesResponse>({
       method: 'GET',
-      url: '/items/categories',
+      url: `/${this.realm}/Leagues/${encodeURIComponent(leagueName)}/Items/Categories`,
     });
+  }
+
+  private async fetchCategory(
+    list: 'Uniques' | 'Currencies',
+    category: string,
+    leagueName: string
+  ): Promise<any[]> {
+    const items: any[] = [];
+    for (let page = 1; ; page++) {
+      const data = await this.request<any>({
+        method: 'GET',
+        url: `/${this.realm}/Leagues/${encodeURIComponent(leagueName)}/${list}/ByCategory?Category=${encodeURIComponent(category)}&Page=${page}&PerPage=250`,
+      });
+      items.push(...(data?.Items ?? []));
+      if (!data?.Pages || page >= data.Pages) return items;
+    }
   }
 
   /**
@@ -144,20 +252,36 @@ export class POE2ScoutClient {
       page?: number;
       limit?: number;
     } = {}
-  ): Promise<{ items: UniqueItem[] }> {
+  ): Promise<{ items: UniqueItem[]; total?: number; pages?: number; currentPage?: number }> {
+    const leagueName = await this.resolveLeague(options.league);
+
+    // The service's Search matches whole names only, so match part of a name here.
+    if (options.search) {
+      return searchPage<UniqueItem>(
+        await this.fetchCategory('Uniques', category, leagueName),
+        (it) => [it.Name, it.ItemMetadata?.name],
+        options.search,
+        options.page,
+        options.limit
+      );
+    }
+
     const params = new URLSearchParams();
+    params.append('Category', category);
+    if (options.page) params.append('Page', options.page.toString());
+    if (options.limit) params.append('PerPage', options.limit.toString());
 
-    if (options.league) params.append('league', options.league);
-    if (options.search) params.append('search', options.search);
-    if (options.page) params.append('page', options.page.toString());
-    if (options.limit) params.append('limit', options.limit.toString());
-
-    const url = `/items/unique/${encodeURIComponent(category)}${params.toString() ? `?${params.toString()}` : ''}`;
-
-    return this.request<{ items: UniqueItem[] }>({
+    const data = await this.request<any>({
       method: 'GET',
-      url,
+      url: `/${this.realm}/Leagues/${encodeURIComponent(leagueName)}/Uniques/ByCategory?${params.toString()}`,
     });
+
+    return {
+      items: (data?.Items ?? []) as UniqueItem[],
+      total: data?.Total,
+      pages: data?.Pages,
+      currentPage: data?.CurrentPage,
+    };
   }
 
   /**
@@ -171,20 +295,36 @@ export class POE2ScoutClient {
       page?: number;
       limit?: number;
     } = {}
-  ): Promise<{ items: CurrencyItem[] }> {
+  ): Promise<{ items: CurrencyItem[]; total?: number; pages?: number; currentPage?: number }> {
+    const leagueName = await this.resolveLeague(options.league);
+
+    // The service's Search matches whole names only, so match part of a name here.
+    if (options.search) {
+      return searchPage<CurrencyItem>(
+        await this.fetchCategory('Currencies', category, leagueName),
+        (it) => [it.Text, it.ApiId, it.ItemMetadata?.name],
+        options.search,
+        options.page,
+        options.limit
+      );
+    }
+
     const params = new URLSearchParams();
+    params.append('Category', category);
+    params.append('PerPage', (options.limit ?? 100).toString());
+    if (options.page) params.append('Page', options.page.toString());
 
-    if (options.league) params.append('league', options.league);
-    if (options.search) params.append('search', options.search);
-    if (options.page) params.append('page', options.page.toString());
-    if (options.limit) params.append('limit', options.limit.toString());
-
-    const url = `/items/currency/${encodeURIComponent(category)}${params.toString() ? `?${params.toString()}` : ''}`;
-
-    return this.request<{ items: CurrencyItem[] }>({
+    const data = await this.request<any>({
       method: 'GET',
-      url,
+      url: `/${this.realm}/Leagues/${encodeURIComponent(leagueName)}/Currencies/ByCategory?${params.toString()}`,
     });
+
+    return {
+      items: (data?.Items ?? []) as CurrencyItem[],
+      total: data?.Total,
+      pages: data?.Pages,
+      currentPage: data?.CurrentPage,
+    };
   }
 
   /**
@@ -218,7 +358,10 @@ export class POE2ScoutClient {
   }
 
   /**
-   * Get item price history
+   * Get item price history.
+   *
+   * The API requires LogCount to be a multiple of 4; `days` (if supplied) is
+   * interpreted as roughly two data points per day, otherwise 24 logs.
    */
   async getItemHistory(
     itemId: string,
@@ -233,23 +376,24 @@ export class POE2ScoutClient {
       count: number;
     }>;
   }> {
-    const params = new URLSearchParams();
+    const leagueName = await this.resolveLeague(options.league);
 
-    if (options.league) params.append('league', options.league);
-    if (options.days) params.append('days', options.days.toString());
+    let logCount = options.days ? options.days * 2 : 24;
+    logCount = Math.max(4, Math.round(logCount / 4) * 4);
 
-    const url = `/items/${encodeURIComponent(itemId)}/history${params.toString() ? `?${params.toString()}` : ''}`;
-
-    return this.request<{
-      priceHistory: Array<{
-        timestamp: string;
-        value: number;
-        count: number;
-      }>;
-    }>({
+    const data = await this.request<any>({
       method: 'GET',
-      url,
+      url: `/${this.realm}/Leagues/${encodeURIComponent(leagueName)}/Items/${encodeURIComponent(itemId)}/History?LogCount=${logCount}`,
     });
+
+    const logs = (data?.PriceHistory ?? []) as Array<any>;
+    return {
+      priceHistory: logs.map((l) => ({
+        timestamp: l.Time,
+        value: l.Price,
+        count: l.Quantity,
+      })),
+    };
   }
 
   /**
@@ -258,7 +402,7 @@ export class POE2ScoutClient {
   async getItemFilters(): Promise<ItemFilters> {
     return this.request<ItemFilters>({
       method: 'GET',
-      url: '/items/filters',
+      url: `/Realms/${this.realm}/Filters`,
     });
   }
 
@@ -268,37 +412,77 @@ export class POE2ScoutClient {
   async getLandingSplashInfo(): Promise<LandingSplashInfo> {
     return this.request<LandingSplashInfo>({
       method: 'GET',
-      url: '/items/landingSplashInfo',
+      url: `/Realms/${this.realm}/LandingSplashInfo`,
     });
   }
 
   /**
-   * Get unique base items
+   * Fetch every unique item for a league across all unique categories.
+   *
+   * The new API has no dedicated base-item endpoint, so base-name lookups are
+   * derived from the full unique listing, read again on every call.
+   */
+  private async fetchAllUniques(league?: string): Promise<any[]> {
+    const leagueName = await this.resolveLeague(league);
+    const categories = await this.getItemCategories(leagueName);
+    const uniqueCategories = ((categories as any)?.UniqueCategories ?? []) as Array<any>;
+
+    const all: any[] = [];
+    for (const cat of uniqueCategories) {
+      const apiId = cat.ApiId;
+      if (!apiId) continue;
+      all.push(...(await this.fetchCategory('Uniques', apiId, leagueName)));
+    }
+
+    return all;
+  }
+
+  /**
+   * Get unique base items (distinct base types across all uniques)
    */
   async getUniqueBaseItems(): Promise<UniqueBaseItem[]> {
-    return this.request<UniqueBaseItem[]>({
-      method: 'GET',
-      url: '/items/uniqueBaseItems',
-    });
+    const all = await this.fetchAllUniques();
+    const byBase = new Map<string, UniqueBaseItem>();
+
+    for (const it of all) {
+      const baseType: string = it?.Type ?? it?.ItemMetadata?.base_type ?? '';
+      if (!baseType) continue;
+      const category: string = it?.CategoryApiId ?? '';
+      const existing = byBase.get(baseType);
+      if (existing) {
+        existing.variants.push({ name: it?.Name ?? it?.Text ?? '', category });
+      } else {
+        byBase.set(baseType, {
+          name: baseType,
+          category,
+          variants: [{ name: it?.Name ?? it?.Text ?? '', category }],
+        });
+      }
+    }
+
+    return Array.from(byBase.values());
   }
 
   /**
-   * Get uniques by base name
+   * Get uniques by base name (matched against the item's base type)
    */
   async getUniquesByBaseName(baseName: string): Promise<UniqueItem[]> {
-    return this.request<UniqueItem[]>({
-      method: 'GET',
-      url: `/items/uniquesByBaseName/${encodeURIComponent(baseName)}`,
-    });
+    const all = await this.fetchAllUniques();
+    const q = baseName.toLowerCase();
+    return all.filter((it) => {
+      const baseType: string = it?.Type ?? it?.ItemMetadata?.base_type ?? '';
+      return baseType.toLowerCase().includes(q);
+    }) as UniqueItem[];
   }
 
   /**
    * Get currency item by API ID
    */
-  async getCurrencyById(apiId: string): Promise<CurrencyItem> {
+  async getCurrencyById(apiId: string, league?: string): Promise<CurrencyItem> {
+    const leagueName = await this.resolveLeague(league);
     return this.request<CurrencyItem>({
       method: 'GET',
-      url: `/items/currencyById/${encodeURIComponent(apiId)}`,
+      url: `/${this.realm}/Leagues/${encodeURIComponent(leagueName)}/Currencies/${encodeURIComponent(apiId)}`,
     });
   }
 

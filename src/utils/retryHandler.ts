@@ -78,11 +78,11 @@ export class RetryHandler {
    */
   private defaultRetryCondition(error: any): boolean {
     // Network errors (no response)
-    if (!error.response) {
+    if (!error.status) {
       return true;
     }
 
-    const status = error.response?.status;
+    const status = error.status;
 
     // Retry on server errors (5xx)
     if (status >= 500 && status < 600) {

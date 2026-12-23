@@ -348,7 +348,9 @@ export function createServerForEnvironment(
         enableCircuitBreaker: true,
         circuitBreakerConfig: {
           failureThreshold: 5,
-          timeout: 10000,
+          // Some tools (base-name aggregation) page the whole unique listing
+          // under the API rate limit, so allow generous headroom.
+          timeout: 60000,
           resetTimeout: 60000,
         },
         ...baseOptions,
